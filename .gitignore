@@ -1,0 +1,25 @@
+# Go
+*.exe
+*.test
+*.prof
+gateway/bin/
+indexer/bin/
+vendor/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Models (large, downloaded on first run)
+ml/*/models/
+
+# Editor
+.vscode/
+.idea/
+
+# Logs / runtime
+*.log
+data/
