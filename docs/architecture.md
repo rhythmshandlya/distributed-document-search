@@ -160,3 +160,7 @@ We chose the **split** for the prototype because:
 4. **Narrative**: the decision itself is a senior-engineering signal — knowing *when* to collapse is part of the value, and we document the collapse path explicitly in the spec (§11.6) for cost-/ops-sensitive deployments.
 
 Same logic motivates the polyglot Go-gateway + Python-ML choice: Go for the I/O-bound concurrent gateway, Python for the HuggingFace/ONNX ecosystem where reimplementation costs weeks for marginal gain. The gRPC + protobuf boundary keeps the contract typed and deadlines propagated.
+
+## Observability
+
+Every gateway request emits an OpenTelemetry span via the OTel Collector → Tempo pipeline and a Prometheus `search_request_duration_seconds` histogram. The indexer emits child spans for embed and dual-write. A pre-provisioned Grafana dashboard at `http://localhost:3001/d/dss-slo` shows p50/p95/p99 latency, request rate, cache hit rate, circuit breaker state, and indexing lag. Stack: OTel Collector → Tempo (traces), Prometheus (metrics), Loki (logs, future), Grafana (UI).

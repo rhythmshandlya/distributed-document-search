@@ -1,4 +1,4 @@
-.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean bootstrap postman openapi-lint
+.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean bootstrap postman openapi-lint obs-up
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -47,3 +47,9 @@ postman: ## Regenerate postman/collection.json from openapi.yaml
 
 openapi-lint: ## Lint openapi.yaml (best-effort; skip if swagger-cli install fails)
 	npx -y @apidevtools/swagger-cli validate openapi.yaml
+
+obs-up: ## Bring up the observability stack only (Grafana@3001, Prometheus@9090, Tempo@3200)
+	docker compose up -d otel-collector prometheus tempo loki grafana
+	@echo "Grafana:    http://localhost:3001"
+	@echo "Prometheus: http://localhost:9090"
+	@echo "Tempo:      http://localhost:3200"
