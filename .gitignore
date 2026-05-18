@@ -31,3 +31,14 @@ ml/*/proto_gen/
 
 # Local RSA keys for JWT (do NOT commit)
 /.keys/
+
+# Benchmark artifacts (downloaded datasets, raw run files, venv)
+benchmarks/quality/data/
+benchmarks/quality/runs/
+benchmarks/quality/.venv/
+
+# Benchmark artifacts
+benchmarks/quality/data/
+benchmarks/quality/runs/
+benchmarks/quality/.venv/
+benchmarks/quality/__pycache__/
