@@ -1,4 +1,4 @@
-.PHONY: help up down logs proto bench-quality bench-perf test build clean
+.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -35,5 +35,5 @@ bench-quality: ## Run quality benchmark (nDCG, Recall on NFCorpus)
 bench-perf: ## Run k6 load test
 	k6 run benchmarks/perf/scenarios/search-sustained.js
 
-clean:
+clean: ## Remove built Go binaries
 	rm -rf gateway/bin indexer/bin
