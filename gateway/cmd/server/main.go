@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/dss/gateway/internal/config"
+	"github.com/dss/gateway/internal/health"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 )
@@ -20,9 +21,9 @@ func main() {
 	e.HideBanner = true
 	e.Use(middleware.Recover())
 	e.Use(middleware.RequestID())
-	e.GET("/api/v1/healthz", func(c echo.Context) error {
-		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
-	})
+	healthHandler := health.NewHandler(nil) // dependencies wired in later phases
+	e.GET("/api/v1/healthz", healthHandler.Healthz)
+	e.GET("/api/v1/readyz", healthHandler.Readyz)
 
 	slog.Info("gateway starting", "port", cfg.HTTPPort)
 	if err := e.Start(":" + strconv.Itoa(cfg.HTTPPort)); err != nil && err != http.ErrServerClosed {
