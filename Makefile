@@ -1,4 +1,4 @@
-.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean
+.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean bootstrap
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -37,3 +37,6 @@ bench-perf: ## Run k6 load test
 
 clean: ## Remove built Go binaries
 	rm -rf gateway/bin indexer/bin
+
+bootstrap: ## Initialize OpenSearch index, Qdrant collection, Kafka topics
+	bash deploy/init/bootstrap-all.sh
