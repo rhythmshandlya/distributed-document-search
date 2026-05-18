@@ -42,3 +42,4 @@ benchmarks/quality/data/
 benchmarks/quality/runs/
 benchmarks/quality/.venv/
 benchmarks/quality/__pycache__/
+benchmarks/perf/runs/

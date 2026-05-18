@@ -1,4 +1,4 @@
-.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean bootstrap postman openapi-lint obs-up
+.PHONY: help up down down-clean logs proto bench-quality bench-perf bench-perf-sustained bench-perf-cold bench-perf-burst bench-perf-mixed bench-perf-all test build clean bootstrap postman openapi-lint obs-up
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -32,8 +32,26 @@ build: ## Build Go binaries locally (not via Docker)
 bench-quality: ## Run quality benchmark (nDCG, Recall on NFCorpus)
 	cd benchmarks/quality && python run.py --dataset nfcorpus --modes all
 
-bench-perf: ## Run k6 load test
-	k6 run benchmarks/perf/scenarios/search-sustained.js
+bench-perf: bench-perf-all  ## Alias for bench-perf-all
+
+bench-perf-sustained: ## k6: 100 RPS Zipfian queries (cache-warm)
+	@TOKEN=$$(./scripts/mint-test-jwt.sh acme) BENCH_TOKEN="$$TOKEN" \
+	  k6 run benchmarks/perf/scenarios/search-sustained.js
+
+bench-perf-cold: ## k6: 50 RPS unique queries (cache-cold)
+	@TOKEN=$$(./scripts/mint-test-jwt.sh acme) BENCH_TOKEN="$$TOKEN" \
+	  k6 run benchmarks/perf/scenarios/search-cold.js
+
+bench-perf-burst: ## k6: ramping 10->500 RPS
+	@TOKEN=$$(./scripts/mint-test-jwt.sh acme) BENCH_TOKEN="$$TOKEN" \
+	  k6 run benchmarks/perf/scenarios/search-burst.js
+
+bench-perf-mixed: ## k6: 80/20 read/write mix
+	@TOKEN=$$(./scripts/mint-test-jwt.sh acme) BENCH_TOKEN="$$TOKEN" \
+	  k6 run benchmarks/perf/scenarios/mixed-read-write.js
+
+bench-perf-all: ## Run all 4 k6 scenarios + regenerate results.md
+	bash benchmarks/perf/run-all.sh
 
 clean: ## Remove built Go binaries
 	rm -rf gateway/bin indexer/bin

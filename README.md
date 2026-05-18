@@ -16,6 +16,17 @@ A hybrid retrieval search service: BM25 + dense vector ANN + cross-encoder reran
 
 Numbers are reproducible end-to-end via `make bench-quality` against the running stack. Full table and methodology in [`benchmarks/quality/results.md`](benchmarks/quality/results.md).
 
+## Performance
+
+See [`benchmarks/perf/results.md`](benchmarks/perf/results.md) for k6-driven latency / throughput numbers under four scenarios (sustained-load, cache-cold, burst ramp, mixed 80/20 read/write).
+
+```bash
+# Requires k6 on PATH (winget install k6 / brew install k6).
+./benchmarks/perf/run-all.sh
+# or single scenario:
+make bench-perf-sustained
+```
+
 ## API contract
 
 Full OpenAPI 3.1.0 spec at [`openapi.yaml`](openapi.yaml). Import the auto-generated Postman collection from [`postman/collection.json`](postman/collection.json) → set the `baseUrl` variable to `http://localhost:8080` and the `bearerToken` variable to the output of `./scripts/mint-test-jwt.sh acme`.
