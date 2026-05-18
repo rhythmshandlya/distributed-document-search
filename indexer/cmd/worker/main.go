@@ -13,6 +13,7 @@ import (
 
 	"github.com/dss/indexer/internal/consumer"
 	"github.com/dss/indexer/internal/embedclient"
+	"github.com/dss/indexer/internal/obs"
 	"github.com/dss/indexer/internal/osclient"
 	"github.com/dss/indexer/internal/qdclient"
 	"github.com/dss/indexer/internal/writer"
@@ -37,6 +38,14 @@ func main() {
 	qdCol := env("QDRANT_COLLECTION", "documents")
 	kafkaBroker := env("KAFKA_BROKERS", "kafka:9092")
 	embedAddr := env("EMBED_SERVICE_ADDR", "embed-service:50051")
+	otlpEndpoint := env("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	serviceName := env("OTEL_SERVICE_NAME", "dss-indexer")
+
+	shutdownTracer, err := obs.InitTracer(context.Background(), serviceName, otlpEndpoint, 0.1)
+	if err != nil {
+		slog.Error("otel tracer init", "err", err)
+	}
+	defer shutdownTracer(context.Background())
 
 	osC, err := osclient.New(osURL, osIndex)
 	if err != nil {

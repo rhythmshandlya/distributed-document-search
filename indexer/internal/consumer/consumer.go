@@ -6,6 +6,9 @@ import (
 	"log/slog"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Handler processes a single decoded Message. Returning a non-nil error prevents
@@ -69,8 +72,17 @@ func (c *Consumer) Run(ctx context.Context) error {
 			_ = c.r.CommitMessages(ctx, m)
 			continue
 		}
-		if err := c.h.Handle(ctx, msg); err != nil {
-			slog.Error("handle", "err", err, "doc_id", msg.DocID)
+		tracer := otel.Tracer("dss-indexer")
+		msgCtx, span := tracer.Start(ctx, "indexer.process_message",
+			trace.WithAttributes(
+				attribute.String("doc.id", msg.DocID),
+				attribute.String("tenant.id", msg.TenantID),
+				attribute.String("op", msg.Op),
+			))
+		handleErr := c.h.Handle(msgCtx, msg)
+		span.End()
+		if handleErr != nil {
+			slog.Error("handle", "err", handleErr, "doc_id", msg.DocID)
 			continue
 		}
 		if err := c.r.CommitMessages(ctx, m); err != nil {

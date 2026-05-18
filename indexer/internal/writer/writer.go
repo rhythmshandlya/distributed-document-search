@@ -9,6 +9,9 @@ import (
 
 	"github.com/dss/indexer/internal/chunker"
 	"github.com/dss/indexer/internal/consumer"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Embedder converts text into a dense vector. Implementations should apply
@@ -81,24 +84,41 @@ func (w *Writer) Handle(ctx context.Context, msg consumer.Message) error {
 }
 
 func (w *Writer) upsert(ctx context.Context, msg consumer.Message) error {
+	tracer := otel.Tracer("dss-indexer")
 	chunks := chunker.Chunk(msg.Title+"\n"+msg.Body, chunker.Config{MaxTokens: 256, Overlap: 64})
 	for _, ch := range chunks {
 		chunkID := makeChunkID(msg.DocID, ch.Offset)
-		vec, err := w.embed.Embed(ctx, ch.Text)
+
+		embedCtx, embedSpan := tracer.Start(ctx, "indexer.embed",
+			trace.WithAttributes(
+				attribute.String("doc.id", msg.DocID),
+				attribute.Int("chunk.offset", ch.Offset),
+			))
+		vec, err := w.embed.Embed(embedCtx, ch.Text)
+		embedSpan.End()
 		if err != nil {
 			return err
 		}
-		if err := w.os.UpsertChunk(ctx, ChunkDoc{
+
+		writeCtx, writeSpan := tracer.Start(ctx, "indexer.dual_write",
+			trace.WithAttributes(
+				attribute.String("doc.id", msg.DocID),
+				attribute.String("chunk.id", chunkID),
+			))
+		if err := w.os.UpsertChunk(writeCtx, ChunkDoc{
 			ChunkID: chunkID, DocID: msg.DocID, TenantID: msg.TenantID, ChunkOffset: ch.Offset,
 			Title: msg.Title, Body: ch.Text, Metadata: msg.Metadata, IndexedAt: time.Now().UTC(),
 		}); err != nil {
+			writeSpan.End()
 			return err
 		}
-		if err := w.qd.UpsertChunk(ctx, ChunkPoint{
+		if err := w.qd.UpsertChunk(writeCtx, ChunkPoint{
 			ChunkID: chunkID, DocID: msg.DocID, TenantID: msg.TenantID, Vector: vec,
 		}); err != nil {
+			writeSpan.End()
 			return err
 		}
+		writeSpan.End()
 	}
 	return nil
 }
