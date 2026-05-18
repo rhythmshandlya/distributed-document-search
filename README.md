@@ -4,8 +4,6 @@ A multi-tenant hybrid retrieval service that combines three complementary signal
 
 Around that core sits the operational envelope a production system needs: JWT auth, per-tenant token-bucket rate limiting, Redis result/embedding/doc caching, idempotent dual-write indexing via Kafka, circuit breakers + bulkheads on outbound dependencies, graceful degradation surfaced through `X-Degraded`, and RED-method telemetry via OpenTelemetry → Prometheus / Tempo / Grafana.
 
-📄 **For reviewers:** the architecture write-up is in [`submission/SUBMISSION.md`](submission/SUBMISSION.md) (also available as [`SUBMISSION.docx`](submission/SUBMISSION.docx)).
-
 ---
 
 ## Headline results
@@ -27,7 +25,7 @@ Reproducible end-to-end via `make bench-quality`. Full table and methodology in 
 
 Four planes, each with one responsibility. Cross-plane traffic is small and contractual (gRPC + HTTP + Kafka).
 
-![Architecture](submission/diagrams/architecture.png)
+![Architecture](assets/diagrams/architecture.png)
 
 | Plane | Component | Why this choice |
 |---|---|---|
@@ -45,19 +43,19 @@ Four planes, each with one responsibility. Cross-plane traffic is small and cont
 
 The embed model has a 512-token context; documents can be 1 MB. Recursive split on `\n\n` → `\n` → `. ` → token boundary, targeting **256 tokens** per chunk with **64-token overlap**. Each chunk gets `chunk_id = uuid5(doc_id, offset)` and `parent_doc_id` in its payload.
 
-![Chunker](submission/diagrams/chunker.png)
+![Chunker](assets/diagrams/chunker.png)
 
 ### Indexing path (write, async)
 
 The hot path is one Kafka produce — sub-10 ms. Embed + dual-write are slow (~80 ms per chunk) but happen in the indexer behind a Kafka topic. `chunk_id` is the primary key in both OpenSearch and Qdrant, so idempotent retries give **effectively-once** semantics on top of Kafka's at-least-once delivery.
 
-![Indexing](submission/diagrams/indexing.png)
+![Indexing](assets/diagrams/indexing.png)
 
 ### Retrieval path (read, hot)
 
 Cache lookup first; on miss, sparse + dense fan out under a shared 250 ms deadline; RRF fuses; hydrate via OpenSearch `mget`; rerank the top cohort; sort, dedup by `parent_doc_id`, slice to `top_k`, return.
 
-![Retrieval](submission/diagrams/retrieval.png)
+![Retrieval](assets/diagrams/retrieval.png)
 
 ---
 
@@ -132,15 +130,10 @@ Available modes: `hybrid` (default) · `sparse` (BM25 only) · `dense` (ANN only
 ### 4 · Generate load
 
 ```bash
-# Bash (no Python deps required):
-bash scripts/load-test.sh 120 4              # 120 s × 4 workers
-bash scripts/load-test-mixed.sh 300 2        # 30% cache hit / 70% miss mix
-
-# Python (richer summary: p50/p95/p99 from sorted samples):
-python scripts/load-test.py --duration 60 --workers 4
+python scripts/load-test.py --duration 120 --workers 4
 ```
 
-Each script prints a per-run SLO summary (count, RPS, p50/p95/p99, error rate, mode breakdown, cache hit/miss, degradation counts).
+Prints a per-run SLO summary (count, RPS, p50/p95/p99, error rate, mode breakdown, cache hit/miss, degradation counts) from sorted real samples — no histogram interpolation.
 
 ### 5 · Postman
 
@@ -178,7 +171,7 @@ Three URLs once the stack is up:
 
 The provisioned dashboard (`deploy/grafana/dashboards/dss-slo.json`) shows 9 panels covering RED, cache effectiveness, breaker state, and indexing lag. Example state under load:
 
-![Grafana SLO dashboard](submission/screenshots/grafana-slo-dashboard.png)
+![Grafana SLO dashboard](assets/screenshots/grafana-slo-dashboard.png)
 
 Metric families exposed at `GET /metrics`:
 
@@ -296,20 +289,14 @@ Errors use RFC 9457 (`application/problem+json`). The full spec is in [`openapi.
 │       └── results.md
 │
 ├── scripts/
-│   ├── gen-rsa-key.sh         ← one-time RSA keypair for JWT issuer/validator
-│   ├── mint-test-jwt.sh       ← mint a tenant-scoped JWT (1 h validity)
-│   ├── load-test.sh           ← bash load tester (uniform mode mix)
-│   ├── load-test-mixed.sh     ← bash load tester (30/70 hit/miss split)
-│   ├── load-test.py           ← Python load tester (sorted-percentile summary)
-│   ├── update-postman-examples.py  ← inject real captured responses into collection.json
-│   ├── render-mermaid.py      ← render submission/SUBMISSION.md diagrams → PNG
-│   └── build-docx.py          ← compile 3-page SUBMISSION.docx from the architecture artifacts
+│   ├── gen-rsa-key.sh                ← one-time RSA keypair for JWT issuer/validator
+│   ├── mint-test-jwt.sh              ← mint a tenant-scoped JWT (1 h validity)
+│   ├── load-test.py                  ← load tester with sorted-percentile SLO summary
+│   └── update-postman-examples.py    ← inject real captured responses into collection.json
 │
-└── submission/
-    ├── SUBMISSION.md          ← architecture write-up for reviewers
-    ├── SUBMISSION.docx        ← 3-page Word version (auto-generated)
-    ├── diagrams/              ← PNGs rendered from SUBMISSION.md (architecture/chunker/indexing/retrieval)
-    └── screenshots/           ← Grafana dashboard, panel captures
+└── assets/
+    ├── diagrams/              ← architecture / chunker / indexing / retrieval (PNG)
+    └── screenshots/           ← Grafana SLO dashboard
 ```
 
 ---
