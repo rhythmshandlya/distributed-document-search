@@ -11,7 +11,7 @@ COPY src/ ./src/
 COPY proto_gen/ ./proto_gen/
 
 ENV PYTHONUNBUFFERED=1
-ENV PYTHONPATH=/app
+ENV PYTHONPATH=/app:/app/proto_gen
 EXPOSE 50052
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
   CMD python -c "import grpc; from proto_gen import rerank_pb2, rerank_pb2_grpc; \

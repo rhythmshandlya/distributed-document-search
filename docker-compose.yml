@@ -60,6 +60,23 @@ services:
       start_period: 60s
       retries: 5
 
+  rerank-service:
+    build:
+      context: ./ml/rerank-service
+      dockerfile: Dockerfile
+    container_name: dss-rerank
+    environment:
+      - RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
+      - GRPC_PORT=50052
+      - LOG_LEVEL=INFO
+    ports: ["50052:50052"]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import grpc; from proto_gen import rerank_pb2, rerank_pb2_grpc; ch=grpc.insecure_channel('localhost:50052'); stub=rerank_pb2_grpc.RerankerStub(ch); r=stub.Health(rerank_pb2.HealthRequest(), timeout=2); exit(0 if r.status=='ok' else 1)\""]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+
   kafka:
     image: apache/kafka:3.7.0
     container_name: dss-kafka
