@@ -28,3 +28,6 @@ ml/*/models/
 gateway/internal/grpcclients/gen/
 indexer/internal/embedclient/gen/
 ml/*/proto_gen/
+
+# Local RSA keys for JWT (do NOT commit)
+/.keys/

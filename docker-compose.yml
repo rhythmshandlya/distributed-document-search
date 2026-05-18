@@ -93,7 +93,10 @@ services:
       - KAFKA_BROKERS=kafka:9092
       - EMBED_SERVICE_ADDR=embed-service:50051
       - RERANK_SERVICE_ADDR=rerank-service:50052
+      - JWT_PUBLIC_KEY_PATH=/keys/jwt-test.pub
     ports: ["8080:8080"]
+    volumes:
+      - ./.keys:/keys:ro
     depends_on:
       opensearch: { condition: service_healthy }
       qdrant:     { condition: service_healthy }
