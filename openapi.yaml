@@ -1,0 +1,730 @@
+openapi: 3.1.0
+info:
+  title: Distributed Document Search Service API
+  version: 0.1.0
+  description: |
+    Hybrid retrieval search service — BM25 (OpenSearch) + dense vector ANN (Qdrant,
+    BGE-small-en-v1.5) + cross-encoder reranking (ms-marco-MiniLM-L-6-v2), fused
+    with Reciprocal Rank Fusion (k=60).
+
+    Multi-tenant: every request is bound to the `tenant_id` claim in the JWT;
+    the gateway enforces tenant isolation against every downstream store as
+    defense-in-depth.
+
+    Errors follow [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457).
+    Note: the gateway currently returns these problem documents under the
+    `application/json` content type rather than `application/problem+json`;
+    the JSON body shape is otherwise compliant.
+
+    Authentication is `Authorization: Bearer <JWT>`, RS256-signed. Mint a test
+    JWT via `./scripts/mint-test-jwt.sh <tenant_id>`.
+  contact:
+    name: DSS maintainers
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local docker-compose stack
+tags:
+  - name: health
+    description: Liveness and readiness probes (public, unauthenticated)
+  - name: documents
+    description: Document ingest / retrieval / delete (async, Kafka-backed)
+  - name: search
+    description: Hybrid search with optional reranking
+paths:
+  /api/v1/healthz:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      description: |
+        Returns `200 OK` with a fixed body if the gateway process is alive.
+        Does not check any downstream dependency. Safe to scrape at high
+        frequency from a load balancer.
+      operationId: getHealthz
+      security: []
+      responses:
+        '200':
+          description: Process is alive.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthzResponse' }
+              example:
+                status: ok
+  /api/v1/readyz:
+    get:
+      tags: [health]
+      summary: Readiness probe (three-state)
+      description: |
+        Reports per-dependency status. Three terminal states:
+
+        - `ready`     — every dependency is up. HTTP 200.
+        - `degraded`  — at least one non-critical dependency is down or
+          degraded, but search can still serve traffic (possibly with
+          fewer features, e.g. rerank disabled). HTTP 200.
+        - `not-ready` — at least one critical dependency (OpenSearch,
+          Qdrant, Redis, Kafka) is down. HTTP 503.
+
+        Use this for load-balancer readiness gates and for Kubernetes
+        `readinessProbe`.
+      operationId: getReadyz
+      security: []
+      responses:
+        '200':
+          description: Either `ready` or `degraded`. Inspect `status` and `dependencies`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadyzResponse' }
+              examples:
+                ready:
+                  summary: Everything up
+                  value:
+                    status: ready
+                    dependencies:
+                      opensearch: { status: up,   latency_ms: 4 }
+                      qdrant:     { status: up,   latency_ms: 6 }
+                      redis:      { status: up,   latency_ms: 1 }
+                      kafka:      { status: up,   latency_ms: 8 }
+                      embed:      { status: up,   latency_ms: 12 }
+                      rerank:     { status: up,   latency_ms: 18 }
+                    checked_at: '2026-05-18T12:34:56Z'
+                degraded:
+                  summary: Rerank service down → fused-only path still works
+                  value:
+                    status: degraded
+                    dependencies:
+                      opensearch: { status: up,    latency_ms: 4 }
+                      qdrant:     { status: up,    latency_ms: 6 }
+                      redis:      { status: up,    latency_ms: 1 }
+                      kafka:      { status: up,    latency_ms: 8 }
+                      embed:      { status: up,    latency_ms: 12 }
+                      rerank:     { status: down,  latency_ms: 2000, circuit: open }
+                    checked_at: '2026-05-18T12:34:56Z'
+        '503':
+          description: At least one critical dependency is down. Body uses the same shape but `status` is `not-ready`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadyzResponse' }
+              example:
+                status: not-ready
+                dependencies:
+                  opensearch: { status: down, latency_ms: 2000, circuit: open }
+                  qdrant:     { status: up,   latency_ms: 6 }
+                  redis:      { status: up,   latency_ms: 1 }
+                  kafka:      { status: up,   latency_ms: 8 }
+                checked_at: '2026-05-18T12:34:56Z'
+  /api/v1/documents:
+    post:
+      tags: [documents]
+      summary: Index or upsert a document (async)
+      description: |
+        Enqueues a document for indexing on Kafka. Returns `202 Accepted`
+        immediately with an `estimated_searchable_in_ms` hint. The indexer
+        chunks, embeds, and dual-writes to OpenSearch + Qdrant; the document
+        typically becomes searchable within ~1–2 seconds under normal load.
+
+        Idempotency: pass a stable `doc_id` to upsert; omit it to let the
+        gateway mint a UUID v4.
+
+        Body size limit: 1 MiB (returns 413 if exceeded).
+      operationId: postDocument
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DocumentUpsertReq' }
+            example:
+              doc_id: 'doc-2026-05-18-001'
+              title: 'Configuring TLS in Envoy'
+              body: 'Envoy supports TLS termination via the TlsContext...'
+              metadata:
+                source: 'docs.envoyproxy.io'
+                lang: en
+                tags: ['tls', 'security']
+      responses:
+        '202':
+          description: Document accepted for asynchronous indexing.
+          headers:
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentUpsertResp' }
+              example:
+                doc_id: 'doc-2026-05-18-001'
+                tenant_id: 'acme'
+                status: queued
+                status_url: /api/v1/documents/doc-2026-05-18-001
+                estimated_searchable_in_ms: 1500
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/documents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/DocId'
+    get:
+      tags: [documents]
+      summary: Retrieve a single document
+      description: |
+        Returns the indexed document as stored in OpenSearch. The tenant on
+        the document must match the tenant in the JWT, otherwise the gateway
+        returns 404 (not 403, to avoid leaking existence across tenants).
+      operationId: getDocument
+      responses:
+        '200':
+          description: Document found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Document' }
+              example:
+                doc_id: 'doc-2026-05-18-001'
+                tenant_id: 'acme'
+                title: 'Configuring TLS in Envoy'
+                body: 'Envoy supports TLS termination via the TlsContext...'
+                metadata: { source: 'docs.envoyproxy.io', lang: en }
+                indexed_at: '2026-05-18T12:34:56Z'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [documents]
+      summary: Delete a document (async, tombstone-backed)
+      description: |
+        Writes a short-lived tombstone to Redis (so the document drops out
+        of subsequent search results immediately) and enqueues a delete on
+        Kafka. The indexer performs the dual-delete on OpenSearch + Qdrant
+        asynchronously. Returns 202 even if the document does not exist
+        (idempotent delete).
+      operationId: deleteDocument
+      responses:
+        '202':
+          description: Delete accepted; tombstone in place.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocumentDeleteResp' }
+              example:
+                doc_id: 'doc-2026-05-18-001'
+                status: delete_queued
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/search:
+    get:
+      tags: [search]
+      summary: Hybrid search
+      description: |
+        Runs the hybrid retrieval pipeline:
+
+        1. Parallel fan-out: BM25 (OpenSearch) + dense ANN (Qdrant, BGE-small-en-v1.5).
+        2. Reciprocal Rank Fusion (k=60) over the union of the two candidate sets.
+        3. Cross-encoder rerank of the top 50 distinct parent documents
+           (skipped when `mode=rerank_off` or when the rerank circuit is open).
+
+        Degradation is **explicit**: when a downstream service is unhealthy
+        the gateway reports it in the `X-Degraded` response header and
+        continues to serve a best-effort result (e.g. `qdrant` down →
+        BM25-only fallback). Latency per stage is surfaced in
+        `X-Latency-{Sparse,Dense,Rerank,Embed,Total}-Ms` headers.
+      operationId: getSearch
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: User query string. Empty values are rejected with 400.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 1024
+          example: vitamin c immune system
+        - name: top_k
+          in: query
+          required: false
+          description: Number of hits to return after fusion + rerank.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 10
+          example: 10
+        - name: mode
+          in: query
+          required: false
+          description: |
+            Retrieval mode. Useful for A/B comparison and for skipping
+            expensive stages when latency budget is tight.
+
+            - `hybrid`      — BM25 + dense + RRF + rerank (default).
+            - `sparse`      — BM25-only, no rerank.
+            - `dense`       — Dense ANN only, no rerank.
+            - `rerank_off`  — Hybrid (BM25 + dense + RRF) but skip the rerank stage.
+          schema:
+            type: string
+            enum: [hybrid, sparse, dense, rerank_off]
+            default: hybrid
+      responses:
+        '200':
+          description: Search results (possibly degraded — check `X-Degraded`).
+          headers:
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+              description: Whether the result was served from the Redis result cache.
+            X-Latency-Total-Ms:
+              schema: { type: integer }
+              description: End-to-end latency for this request, including auth + handler overhead.
+            X-Latency-Sparse-Ms:
+              schema: { type: integer }
+              description: Time spent in the BM25 / OpenSearch branch.
+            X-Latency-Dense-Ms:
+              schema: { type: integer }
+              description: Time spent in the dense ANN / Qdrant branch (includes query embedding).
+            X-Latency-Embed-Ms:
+              schema: { type: integer }
+              description: Time spent calling embed-service.
+            X-Latency-Rerank-Ms:
+              schema: { type: integer }
+              description: Time spent in the cross-encoder rerank stage. Absent on `mode=sparse|dense|rerank_off`.
+            X-Degraded:
+              schema: { type: string }
+              description: |
+                Comma-separated list of degradation reasons, e.g. `rerank-skipped`,
+                `qdrant-down`, `embed-down`. Absent header means a clean run.
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchResponse' }
+              examples:
+                hybrid:
+                  summary: Default hybrid mode with rerank
+                  value:
+                    query: 'vitamin c immune system'
+                    took_ms: 42
+                    total: 2
+                    results:
+                      - doc_id: 'doc-001'
+                        score: 7.12
+                        score_breakdown: { bm25: 12.4, dense_cos: 0.81, rrf: 0.032, rerank: 7.12 }
+                        title: 'Vitamin C and the common cold'
+                        snippet: '...vitamin C supplementation showed a modest reduction in cold duration...'
+                        highlights: ['<em>vitamin C</em>', 'common cold']
+                        metadata: { source: 'pubmed', year: 2019 }
+                      - doc_id: 'doc-014'
+                        score: 5.88
+                        score_breakdown: { bm25: 9.1, dense_cos: 0.74, rrf: 0.029, rerank: 5.88 }
+                        title: 'Ascorbic acid and immune function'
+                        snippet: '...ascorbic acid plays a role in neutrophil function...'
+                        highlights: ['ascorbic acid', 'immune']
+                        metadata: { source: 'pubmed', year: 2021 }
+                sparse:
+                  summary: BM25-only mode (no rerank, no dense branch)
+                  value:
+                    query: 'vitamin c immune system'
+                    took_ms: 11
+                    total: 1
+                    results:
+                      - doc_id: 'doc-001'
+                        score: 12.4
+                        score_breakdown: { bm25: 12.4, dense_cos: 0, rrf: 0, rerank: 0 }
+                        title: 'Vitamin C and the common cold'
+                        snippet: '...vitamin C supplementation showed a modest reduction in cold duration...'
+                        highlights: ['<em>vitamin C</em>']
+                        metadata: { source: 'pubmed', year: 2019 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        RS256-signed JWT. Required claims:
+
+        - `sub`        — string, subject (user id).
+        - `tenant_id`  — string, **required**; bound to every downstream request.
+        - `iat`, `exp` — standard Unix epoch seconds.
+        - `roles`      — optional `string[]`.
+
+        The gateway loads the public key from the path in env var
+        `JWT_PUBLIC_KEY_PATH` (default `/keys/jwt-test.pub` in the docker
+        image). Mint a token for local use:
+
+        ```
+        TOKEN=$(./scripts/mint-test-jwt.sh acme)
+        ```
+  parameters:
+    DocId:
+      name: id
+      in: path
+      required: true
+      description: Document identifier. Caller-supplied on upsert or auto-minted UUID v4.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+      example: 'doc-2026-05-18-001'
+  headers:
+    XRateLimitRemaining:
+      schema: { type: integer }
+      description: |
+        Tokens remaining in the caller's tenant bucket. The bucket is a
+        per-tenant token bucket implemented in Redis (Lua-atomic refill).
+        When this reaches 0 the next request returns 429 with a `Retry-After`
+        header.
+    RetryAfter:
+      schema: { type: integer }
+      description: |
+        Seconds to wait before retrying. Present on 429 and (when known)
+        on 503 responses.
+  responses:
+    BadRequest:
+      description: Malformed request (bad JSON, missing required field, invalid query param).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: 'https://search.example/errors/bad-json'
+            title: bad-json
+            status: 400
+            detail: 'unexpected end of JSON input'
+    Unauthorized:
+      description: Missing, malformed, or expired bearer token.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: 'https://search.example/errors/missing-claims'
+            title: missing-claims
+            status: 401
+            detail: 'no auth claims'
+    Forbidden:
+      description: |
+        Token is valid but the caller lacks permission for the resource
+        (e.g. tenant mismatch enforced higher in the stack). Note: for the
+        documents endpoints, cross-tenant access is masked as 404 to avoid
+        leaking existence; explicit 403 is reserved for future per-role
+        gating.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: 'https://search.example/errors/forbidden'
+            title: forbidden
+            status: 403
+            detail: 'role not permitted'
+    NotFound:
+      description: Document does not exist (or belongs to a different tenant).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: 'https://search.example/errors/not-found'
+            title: not-found
+            status: 404
+            detail: 'document not found'
+    PayloadTooLarge:
+      description: Request body exceeds 1 MiB.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: 'https://search.example/errors/body-too-large'
+            title: body-too-large
+            status: 413
+            detail: 'max 1MB'
+    TooManyRequests:
+      description: Per-tenant rate limit exceeded.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/XRateLimitRemaining'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: 'https://search.example/errors/rate-limited'
+            title: rate-limited
+            status: 429
+            detail: 'tenant bucket empty; retry in 1s'
+    ServiceUnavailable:
+      description: |
+        A critical downstream is unavailable (e.g. Kafka producer error on
+        upsert/delete). The gateway returns this rather than a generic 500
+        so callers can distinguish transient infra issues from genuine bugs.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: 'https://search.example/errors/kafka-down'
+            title: kafka-down
+            status: 503
+            detail: 'kafka: write timeout'
+  schemas:
+    HealthzResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+      example:
+        status: ok
+    ReadyzDependency:
+      type: object
+      required: [status, latency_ms]
+      properties:
+        status:
+          type: string
+          enum: [up, degraded, down]
+          description: Per-dependency state.
+        latency_ms:
+          type: integer
+          minimum: 0
+          description: Round-trip latency for the dependency probe, in milliseconds.
+        circuit:
+          type: string
+          enum: [closed, open, half-open]
+          description: Circuit-breaker state for this dependency (only present if a breaker wraps it).
+      example:
+        status: up
+        latency_ms: 4
+        circuit: closed
+    ReadyzResponse:
+      type: object
+      required: [status, dependencies, checked_at]
+      properties:
+        status:
+          type: string
+          enum: [ready, degraded, not-ready]
+        dependencies:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/ReadyzDependency' }
+        checked_at:
+          type: string
+          format: date-time
+      example:
+        status: ready
+        dependencies:
+          opensearch: { status: up, latency_ms: 4 }
+          qdrant:     { status: up, latency_ms: 6 }
+          redis:      { status: up, latency_ms: 1 }
+          kafka:      { status: up, latency_ms: 8 }
+        checked_at: '2026-05-18T12:34:56Z'
+    DocumentUpsertReq:
+      type: object
+      required: [title, body]
+      properties:
+        doc_id:
+          type: string
+          description: Optional client-supplied id for idempotent upsert. UUID v4 is minted when omitted.
+          maxLength: 256
+        title:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        body:
+          type: string
+          minLength: 1
+          description: Raw text body. Hard cap 1 MiB.
+        metadata:
+          type: object
+          description: Free-form JSON object. Stored as a payload alongside the document; available in `metadata` on each search result.
+          additionalProperties: true
+        wait_for_indexed:
+          type: boolean
+          default: false
+          description: |
+            Reserved for future use. When implemented, the gateway will
+            block (up to a small timeout) until the indexer reports the
+            document is searchable. Currently ignored.
+      example:
+        doc_id: 'doc-2026-05-18-001'
+        title: 'Configuring TLS in Envoy'
+        body: 'Envoy supports TLS termination via the TlsContext...'
+        metadata: { source: 'docs.envoyproxy.io', lang: en, tags: ['tls', 'security'] }
+    DocumentUpsertResp:
+      type: object
+      required: [doc_id, tenant_id, status, status_url, estimated_searchable_in_ms]
+      properties:
+        doc_id: { type: string }
+        tenant_id: { type: string }
+        status:
+          type: string
+          enum: [queued]
+        status_url:
+          type: string
+          description: Convenience URL the caller can poll to confirm the document is searchable.
+        estimated_searchable_in_ms:
+          type: integer
+          minimum: 0
+          description: Best-effort hint, in milliseconds. Typically ~1500.
+      example:
+        doc_id: 'doc-2026-05-18-001'
+        tenant_id: 'acme'
+        status: queued
+        status_url: /api/v1/documents/doc-2026-05-18-001
+        estimated_searchable_in_ms: 1500
+    DocumentDeleteResp:
+      type: object
+      required: [doc_id, status]
+      properties:
+        doc_id: { type: string }
+        status:
+          type: string
+          enum: [delete_queued]
+      example:
+        doc_id: 'doc-2026-05-18-001'
+        status: delete_queued
+    Document:
+      type: object
+      required: [doc_id, tenant_id, title, body]
+      properties:
+        doc_id: { type: string }
+        tenant_id: { type: string }
+        title: { type: string }
+        body: { type: string }
+        metadata:
+          type: object
+          additionalProperties: true
+        indexed_at:
+          type: string
+          format: date-time
+      example:
+        doc_id: 'doc-2026-05-18-001'
+        tenant_id: 'acme'
+        title: 'Configuring TLS in Envoy'
+        body: 'Envoy supports TLS termination via the TlsContext...'
+        metadata: { source: 'docs.envoyproxy.io', lang: en }
+        indexed_at: '2026-05-18T12:34:56Z'
+    ScoreBreakdown:
+      type: object
+      description: |
+        Per-stage scores for a single hit. Zero means "stage skipped for
+        this mode" rather than "score genuinely zero".
+      required: [bm25, dense_cos, rrf, rerank]
+      properties:
+        bm25:
+          type: number
+          description: Raw BM25 score from OpenSearch.
+        dense_cos:
+          type: number
+          description: Cosine similarity from Qdrant (1.0 = identical).
+        rrf:
+          type: number
+          description: Reciprocal Rank Fusion score (k=60).
+        rerank:
+          type: number
+          description: Cross-encoder rerank score. 0 when `mode` skips reranking.
+      example:
+        bm25: 12.4
+        dense_cos: 0.81
+        rrf: 0.032
+        rerank: 7.12
+    SearchResult:
+      type: object
+      required: [doc_id, score, score_breakdown, title]
+      properties:
+        doc_id: { type: string }
+        score:
+          type: number
+          description: Final score used for ranking. Equals `rerank` in `hybrid` mode, `bm25` in `sparse`, `dense_cos` in `dense`, and `rrf` in `rerank_off`.
+        score_breakdown: { $ref: '#/components/schemas/ScoreBreakdown' }
+        title: { type: string }
+        snippet:
+          type: string
+          description: OpenSearch-generated snippet around the best match.
+        highlights:
+          type: array
+          items: { type: string }
+          description: HTML-tagged highlight fragments from OpenSearch (`<em>`-wrapped).
+        metadata:
+          type: object
+          additionalProperties: true
+      example:
+        doc_id: 'doc-001'
+        score: 7.12
+        score_breakdown: { bm25: 12.4, dense_cos: 0.81, rrf: 0.032, rerank: 7.12 }
+        title: 'Vitamin C and the common cold'
+        snippet: '...vitamin C supplementation showed a modest reduction in cold duration...'
+        highlights: ['<em>vitamin C</em>', 'common cold']
+        metadata: { source: 'pubmed', year: 2019 }
+    SearchResponse:
+      type: object
+      required: [query, took_ms, total, results]
+      properties:
+        query:
+          type: string
+          description: Echo of the request `q` parameter.
+        took_ms:
+          type: integer
+          minimum: 0
+          description: End-to-end handler latency in milliseconds.
+        total:
+          type: integer
+          minimum: 0
+          description: Number of results in `results`. Always ≤ `top_k`.
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/SearchResult' }
+      example:
+        query: 'vitamin c immune system'
+        took_ms: 42
+        total: 1
+        results:
+          - doc_id: 'doc-001'
+            score: 7.12
+            score_breakdown: { bm25: 12.4, dense_cos: 0.81, rrf: 0.032, rerank: 7.12 }
+            title: 'Vitamin C and the common cold'
+            snippet: '...vitamin C supplementation showed a modest reduction in cold duration...'
+            highlights: ['<em>vitamin C</em>']
+            metadata: { source: 'pubmed', year: 2019 }
+    Problem:
+      type: object
+      description: |
+        RFC 9457 Problem Details envelope. The gateway emits these with
+        `Content-Type: application/json`; the body shape is otherwise
+        compliant with `application/problem+json`.
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+          format: uri
+          description: URI reference identifying the problem type.
+        title:
+          type: string
+          description: Short human-readable summary; stable across occurrences.
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+          description: Human-readable explanation specific to this occurrence.
+        instance:
+          type: string
+          format: uri
+          description: Optional URI reference identifying the specific occurrence.
+      example:
+        type: 'https://search.example/errors/missing-q'
+        title: missing-q
+        status: 400
+        detail: 'q required'
+security:
+  - bearerAuth: []

@@ -1,4 +1,4 @@
-.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean bootstrap
+.PHONY: help up down down-clean logs proto bench-quality bench-perf test build clean bootstrap postman openapi-lint
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -40,3 +40,10 @@ clean: ## Remove built Go binaries
 
 bootstrap: ## Initialize OpenSearch index, Qdrant collection, Kafka topics
 	bash deploy/init/bootstrap-all.sh
+
+postman: ## Regenerate postman/collection.json from openapi.yaml
+	npx -y openapi-to-postmanv2 -s openapi.yaml -o postman/collection.json -p
+	@echo "Postman collection regenerated"
+
+openapi-lint: ## Lint openapi.yaml (best-effort; skip if swagger-cli install fails)
+	npx -y @apidevtools/swagger-cli validate openapi.yaml

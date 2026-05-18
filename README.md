@@ -16,6 +16,12 @@ A hybrid retrieval search service: BM25 + dense vector ANN + cross-encoder reran
 
 Numbers are reproducible end-to-end via `make bench-quality` against the running stack. Full table and methodology in [`benchmarks/quality/results.md`](benchmarks/quality/results.md).
 
+## API contract
+
+Full OpenAPI 3.1.0 spec at [`openapi.yaml`](openapi.yaml). Import the auto-generated Postman collection from [`postman/collection.json`](postman/collection.json) → set the `baseUrl` variable to `http://localhost:8080` and the `bearerToken` variable to the output of `./scripts/mint-test-jwt.sh acme`.
+
+Regenerate via `make postman` after editing `openapi.yaml`.
+
 ## Architecture TL;DR
 
 A **Go gateway** orchestrates the hot path; a **Go indexer** drains a Kafka topic and writes asynchronously. Two **Python gRPC services** carry the ML weight — `embed-service` (BGE-small-en-v1.5, 384-dim, 512-token context) and `rerank-service` (`cross-encoder/ms-marco-MiniLM-L-6-v2`). Storage splits across **OpenSearch** (BM25 lexical, facets, highlights), **Qdrant** (HNSW dense ANN with payload-indexed tenant filtering), **Redis** (result cache, embedding cache, per-tenant token-bucket rate limit), and **Kafka** (async indexing bus with at-least-once delivery and idempotent dual-writes).
