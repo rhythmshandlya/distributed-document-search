@@ -13,10 +13,14 @@ PY_OUT_RERANK="../ml/rerank-service/proto_gen"
 
 mkdir -p "$GO_OUT" "$PY_OUT_EMBED" "$PY_OUT_RERANK"
 
-# Go: both protos generated into one tree, the gateway uses both
+# Go: each proto into its own package directory (paths=import respects the
+# `option go_package = ".../v1;…v1"` so files land at gen/embed/v1/ and gen/rerank/v1/).
+# This keeps the two generated Go packages (embedv1, rerankv1) in separate directories
+# as Go requires (one package per directory).
+rm -rf "$GO_OUT/embed" "$GO_OUT/rerank" "$GO_OUT/github.com"
 for f in embed.proto rerank.proto; do
-  protoc --go_out="$GO_OUT" --go_opt=paths=source_relative \
-         --go-grpc_out="$GO_OUT" --go-grpc_opt=paths=source_relative \
+  protoc --go_out="$GO_OUT" --go_opt=module=github.com/dss/proto \
+         --go-grpc_out="$GO_OUT" --go-grpc_opt=module=github.com/dss/proto \
          "$f"
 done
 
