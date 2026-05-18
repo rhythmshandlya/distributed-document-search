@@ -51,8 +51,10 @@ type Hit struct {
 // All read paths apply a tenant_id keyword filter; mismatches surface as ErrNotFound
 // rather than a distinct error to prevent enumeration via timing/error-shape probes.
 type Repo struct {
-	c     *opensearchapi.Client
-	index string
+	c       *opensearchapi.Client
+	index   string
+	baseURL string       // populated when constructed via NewRepoWithURL; enables raw-HTTP Search
+	httpc   *http.Client // ditto
 }
 
 // NewRepo binds a Repo to a specific index. Call EnsureIndex once at startup to
@@ -226,62 +228,77 @@ func (r *Repo) Search(ctx context.Context, tenantID, query string, topK int) ([]
 		"_source": []string{"doc_id", "chunk_id", "tenant_id", "title", "body", "metadata", "tags", "author"},
 	}
 	body, _ := json.Marshal(q)
-	resp, err := r.c.Search(ctx, &opensearchapi.SearchReq{
-		Indices: []string{r.index},
-		Body:    bytes.NewReader(body),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("search: %w", err)
-	}
 
-	// Pull highlights from the raw response body. Index by _id so we can join
-	// onto the typed hits.
-	highlightsByID := map[string]map[string][]string{}
-	if rawResp := resp.Inspect().Response; rawResp != nil && rawResp.Body != nil {
-		raw, readErr := io.ReadAll(rawResp.Body)
-		if readErr == nil && len(raw) > 0 {
-			var parsed struct {
-				Hits struct {
-					Hits []struct {
-						ID        string              `json:"_id"`
-						Highlight map[string][]string `json:"highlight"`
-					} `json:"hits"`
-				} `json:"hits"`
-			}
-			if json.Unmarshal(raw, &parsed) == nil {
-				for _, h := range parsed.Hits.Hits {
-					if len(h.Highlight) > 0 {
-						highlightsByID[h.ID] = h.Highlight
-					}
-				}
-			}
+	// Bypass the v3 typed client for _search: do a direct HTTP POST against the
+	// indexed endpoint and parse the response ourselves. The v3 typed flow has
+	// been flaky in our testing (typed Source not populated as documented), and
+	// raw HTTP is just one extra dependency (baseURL) for the same call.
+	var raw []byte
+	if r.baseURL != "" {
+		httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost,
+			r.baseURL+"/"+r.index+"/_search", bytes.NewReader(body))
+		httpReq.Header.Set("Content-Type", "application/json")
+		httpResp, err := r.httpc.Do(httpReq)
+		if err != nil {
+			return nil, fmt.Errorf("search http: %w", err)
+		}
+		defer httpResp.Body.Close()
+		raw, err = io.ReadAll(httpResp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("search read: %w", err)
+		}
+		if httpResp.StatusCode >= 300 {
+			return nil, fmt.Errorf("search status %d: %s", httpResp.StatusCode, string(raw))
+		}
+	} else {
+		// Fallback to the v3 client if no baseURL was wired
+		resp, err := r.c.Search(ctx, &opensearchapi.SearchReq{
+			Indices: []string{r.index},
+			Body:    bytes.NewReader(body),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("search: %w", err)
+		}
+		if rawResp := resp.Inspect().Response; rawResp != nil && rawResp.Body != nil {
+			raw, _ = io.ReadAll(rawResp.Body)
 		}
 	}
 
-	hits := make([]Hit, 0, len(resp.Hits.Hits))
-	for _, h := range resp.Hits.Hits {
-		var src map[string]any
-		if len(h.Source) > 0 {
-			_ = json.Unmarshal(h.Source, &src)
-		}
+	type rawHit struct {
+		ID        string                 `json:"_id"`
+		Score     float64                `json:"_score"`
+		Source    map[string]any         `json:"_source"`
+		Highlight map[string][]string    `json:"highlight"`
+	}
+	var parsed struct {
+		Hits struct {
+			Hits []rawHit `json:"hits"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("search parse: %w (body: %s)", err, string(raw[:min(200, len(raw))]))
+	}
+
+	hits := make([]Hit, 0, len(parsed.Hits.Hits))
+	for _, h := range parsed.Hits.Hits {
 		hit := Hit{
-			Score:      float64(h.Score),
-			Source:     src,
-			Highlights: highlightsByID[h.ID],
+			Score:      h.Score,
+			Source:     h.Source,
+			Highlights: h.Highlight,
 		}
-		if v, ok := src["doc_id"].(string); ok {
+		if v, ok := h.Source["doc_id"].(string); ok {
 			hit.DocID = v
 		}
-		if v, ok := src["chunk_id"].(string); ok {
+		if v, ok := h.Source["chunk_id"].(string); ok {
 			hit.ChunkID = v
 		}
-		if v, ok := src["tenant_id"].(string); ok {
+		if v, ok := h.Source["tenant_id"].(string); ok {
 			hit.TenantID = v
 		}
-		if v, ok := src["title"].(string); ok {
+		if v, ok := h.Source["title"].(string); ok {
 			hit.Title = v
 		}
-		if v, ok := src["body"].(string); ok {
+		if v, ok := h.Source["body"].(string); ok {
 			hit.Body = v
 		}
 		if hit.TenantID != tenantID {

@@ -61,12 +61,11 @@ func main() {
 	}
 
 	// Infrastructure clients
-	osClient, err := opensearch.NewClient([]string{cfg.OpenSearchURL})
+	osRepo, err := opensearch.NewRepoWithURL(cfg.OpenSearchURL, cfg.OpenSearchIndex)
 	if err != nil {
 		slog.Error("opensearch", "err", err)
 		os.Exit(1)
 	}
-	osRepo := opensearch.NewRepo(osClient, cfg.OpenSearchIndex)
 	_ = osRepo.EnsureIndex(context.Background())
 
 	// Qdrant REST API on port 6333 (cfg.QdrantPort defaults to 6334 which is the gRPC port).
@@ -158,7 +157,9 @@ func (a *sparseAdapter) Search(ctx context.Context, tenantID, query string, k in
 	}
 	out := make([]retriever.Candidate, len(hits))
 	for i, h := range hits {
-		out[i] = retriever.Candidate{ID: h.DocID, Rank: i + 1, Score: h.Score, Source: "sparse"}
+		// ID is chunk_id (the OS _id) so the hydrator's Get(chunkID) resolves.
+		// Parent doc_id surfaces later via the hydrated Doc.ID.
+		out[i] = retriever.Candidate{ID: h.ChunkID, Rank: i + 1, Score: h.Score, Source: "sparse"}
 	}
 	return out, nil
 }
@@ -172,8 +173,8 @@ func (a *denseAdapter) Search(ctx context.Context, tenantID string, vec []float3
 	}
 	out := make([]retriever.Candidate, len(hits))
 	for i, h := range hits {
-		docID, _ := h.Payload["doc_id"].(string)
-		out[i] = retriever.Candidate{ID: docID, Rank: i + 1, Score: h.Score, Source: "dense"}
+		// h.ID is the Qdrant point id, which we set to chunk_id at indexing time.
+		out[i] = retriever.Candidate{ID: h.ID, Rank: i + 1, Score: h.Score, Source: "dense"}
 	}
 	return out, nil
 }

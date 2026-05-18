@@ -19,3 +19,14 @@ func NewClient(addresses []string) (*opensearchapi.Client, error) {
 		},
 	})
 }
+
+// NewRepoWithURL builds a Repo configured with both the v3 typed client (for
+// EnsureIndex/Upsert/Get/Delete) and a raw URL used by Search to bypass v3's
+// quirky typed-Source decoding by reading the raw _search response directly.
+func NewRepoWithURL(baseURL, index string) (*Repo, error) {
+	c, err := NewClient([]string{baseURL})
+	if err != nil {
+		return nil, err
+	}
+	return &Repo{c: c, index: index, baseURL: baseURL, httpc: &http.Client{}}, nil
+}

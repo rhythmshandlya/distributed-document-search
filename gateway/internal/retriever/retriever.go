@@ -197,8 +197,13 @@ func (r *Retriever) Retrieve(ctx context.Context, req Request) (Response, error)
 		if !ok {
 			continue
 		}
+		// Use the hydrated parent doc_id, not the candidate's chunk_id ID.
+		parentID := d.ID
+		if parentID == "" {
+			parentID = c.ID
+		}
 		res := Result{
-			DocID:      c.ID,
+			DocID:      parentID,
 			BM25Score:  d.BM25Score,
 			DenseScore: d.DenseScore,
 			RRFScore:   c.FusedScore,
@@ -218,6 +223,17 @@ func (r *Retriever) Retrieve(ctx context.Context, req Request) (Response, error)
 	if rerankScores != nil {
 		sort.SliceStable(out, func(i, j int) bool { return out[i].RerankScore > out[j].RerankScore })
 	}
+	// Dedup: multiple chunks may map to the same parent doc — keep the best-scoring chunk per parent.
+	seen := make(map[string]bool, len(out))
+	deduped := make([]Result, 0, len(out))
+	for _, r := range out {
+		if seen[r.DocID] {
+			continue
+		}
+		seen[r.DocID] = true
+		deduped = append(deduped, r)
+	}
+	out = deduped
 	if len(out) > req.TopK {
 		out = out[:req.TopK]
 	}
