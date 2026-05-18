@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dss/gateway/internal/auth"
+	"github.com/dss/gateway/internal/breaker"
 	"github.com/dss/gateway/internal/cache"
 	"github.com/dss/gateway/internal/config"
 	"github.com/dss/gateway/internal/grpcclients"
@@ -103,14 +104,17 @@ func main() {
 	embedClient := grpcclients.NewEmbedClient(embedConn)
 	rerankClient := grpcclients.NewRerankClient(rerankConn)
 
+	embedBreaker := breaker.New("embed", breaker.Config{MaxFailures: 5, OpenDuration: 30_000})
+	rerankBreaker := breaker.New("rerank", breaker.Config{MaxFailures: 5, OpenDuration: 30_000})
+
 	producer := gwkafka.NewProducer([]string{cfg.KafkaBrokers}, "doc.upsert")
 	defer producer.Close()
 
 	r := retriever.New(retriever.Deps{
 		Sparse:   &sparseAdapter{osRepo},
 		Dense:    &denseAdapter{qdRepo},
-		Embed:    embedClient,
-		Rerank:   &rerankAdapter{rerankClient},
+		Embed:    &embedBreakerAdapter{c: embedClient, b: embedBreaker},
+		Rerank:   &rerankAdapter{c: rerankClient, b: rerankBreaker},
 		Hydrator: &osHydrator{osRepo},
 	})
 
@@ -133,7 +137,7 @@ func main() {
 		docsH := handlers.NewDocumentsHandler(handlers.DocumentsDeps{
 			Producer: producer, OSRepo: &osRepoAdapter{osRepo}, Cache: &tombstoneAdapter{cacheC},
 		})
-		searchH := handlers.NewSearchHandler(handlers.SearchDeps{Retriever: r})
+		searchH := handlers.NewSearchHandler(handlers.SearchDeps{Retriever: r, Cache: cacheC})
 		authed.POST("/documents", docsH.Post)
 		authed.GET("/documents/:id", docsH.Get)
 		authed.DELETE("/documents/:id", docsH.Delete)
@@ -207,16 +211,47 @@ func (h *osHydrator) Hydrate(ctx context.Context, tenantID string, ids []string)
 	return out, nil
 }
 
+// embedBreakerAdapter wraps EmbedClient with a circuit breaker.
+type embedBreakerAdapter struct {
+	c *grpcclients.EmbedClient
+	b *breaker.Breaker
+}
+
+func (a *embedBreakerAdapter) Embed(ctx context.Context, text string) ([]float32, error) {
+	var vec []float32
+	err := a.b.Do(ctx, func(ctx context.Context) error {
+		v, err := a.c.Embed(ctx, text)
+		if err != nil {
+			return err
+		}
+		vec = v
+		return nil
+	})
+	return vec, err
+}
+
 // rerankAdapter bridges grpcclients.RerankClient (which uses its own Candidate/ScoredDoc
-// types) into the retriever.Reranker interface (which uses retriever.RerankCandidate/ScoredDoc).
-type rerankAdapter struct{ c *grpcclients.RerankClient }
+// types) into the retriever.Reranker interface (which uses retriever.RerankCandidate/ScoredDoc),
+// wrapping the call in a circuit breaker.
+type rerankAdapter struct {
+	c *grpcclients.RerankClient
+	b *breaker.Breaker
+}
 
 func (a *rerankAdapter) Rerank(ctx context.Context, query string, cands []retriever.RerankCandidate) ([]retriever.ScoredDoc, error) {
 	in := make([]grpcclients.RerankCandidate, len(cands))
 	for i, c := range cands {
 		in[i] = grpcclients.RerankCandidate{DocID: c.DocID, Text: c.Text}
 	}
-	scored, err := a.c.Rerank(ctx, query, in)
+	var scored []grpcclients.ScoredDoc
+	err := a.b.Do(ctx, func(ctx context.Context) error {
+		s, err := a.c.Rerank(ctx, query, in)
+		if err != nil {
+			return err
+		}
+		scored = s
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}

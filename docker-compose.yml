@@ -112,6 +112,7 @@ services:
       context: ./indexer
       dockerfile: Dockerfile
     container_name: dss-indexer
+    expose: ["9100"]
     environment:
       - OPENSEARCH_URL=http://opensearch:9200
       - OPENSEARCH_INDEX=documents
@@ -121,6 +122,7 @@ services:
       - EMBED_SERVICE_ADDR=embed-service:50051
       - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4318
       - OTEL_SERVICE_NAME=dss-indexer
+      - METRICS_PORT=9100
     depends_on:
       kafka:         { condition: service_healthy }
       embed-service: { condition: service_healthy }

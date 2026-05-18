@@ -38,6 +38,9 @@ class EmbedServicer(embed_pb2_grpc.EmbedderServicer):
 def _make_server(port: int = 0):
     cfg = Config()
     model = EmbedModel(cfg.model_name)
+    # Warm the bi-encoder so the first user call doesn't pay JIT/cold cost.
+    _ = model.embed("warmup")
+    logger.info("embed-service warmup complete")
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=8),
         options=[

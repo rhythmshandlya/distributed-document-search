@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"time"
 
+	"github.com/dss/indexer/internal/obs"
 	"github.com/segmentio/kafka-go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -72,6 +74,17 @@ func (c *Consumer) Run(ctx context.Context) error {
 			_ = c.r.CommitMessages(ctx, m)
 			continue
 		}
+		tenant := msg.TenantID
+		if tenant == "" {
+			tenant = "unknown"
+		}
+		if !m.Time.IsZero() {
+			lag := time.Since(m.Time).Seconds()
+			if lag < 0 {
+				lag = 0
+			}
+			obs.IndexLag.WithLabelValues(tenant).Set(lag)
+		}
 		tracer := otel.Tracer("dss-indexer")
 		msgCtx, span := tracer.Start(ctx, "indexer.process_message",
 			trace.WithAttributes(
@@ -82,9 +95,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 		handleErr := c.h.Handle(msgCtx, msg)
 		span.End()
 		if handleErr != nil {
+			obs.MessagesProcessed.WithLabelValues(msg.Op, "error").Inc()
 			slog.Error("handle", "err", handleErr, "doc_id", msg.DocID)
 			continue
 		}
+		obs.MessagesProcessed.WithLabelValues(msg.Op, "ok").Inc()
 		if err := c.r.CommitMessages(ctx, m); err != nil {
 			slog.Error("commit", "err", err)
 		}

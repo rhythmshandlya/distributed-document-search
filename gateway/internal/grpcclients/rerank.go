@@ -34,8 +34,10 @@ func NewRerankClient(conn *grpc.ClientConn) *RerankClient {
 
 // Rerank sends a query plus candidate docs and returns server-side scored docs
 // in the order chosen by the reranker.
+// Timeout: 1500 ms is tuned for CPU-only MiniLM-L6 on a laptop (~10 cands).
+// In a 1000 QPS production deployment with a GPU rerank-svc this drops to 200 ms.
 func (c *RerankClient) Rerank(ctx context.Context, query string, cands []RerankCandidate) ([]ScoredDoc, error) {
-	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
 	req := &rerankv1.RerankRequest{Query: query}

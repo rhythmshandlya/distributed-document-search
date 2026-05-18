@@ -6,3 +6,7 @@ scrape_configs:
     static_configs:
       - targets: ['gateway:8080']
     metrics_path: /metrics
+  - job_name: 'indexer'
+    static_configs:
+      - targets: ['indexer:9100']
+    metrics_path: /metrics

@@ -2,19 +2,24 @@
 
 **Submission — Software Engineer Technical Assessment**
 
-A multi-tenant hybrid retrieval service: BM25 + dense-vector ANN + cross-encoder reranking, end-to-end working on a single laptop. 13 services in `docker-compose up`. 46 atomic commits. Quality, design, and trade-offs are all defensible from primary sources — see footnotes throughout.
+A multi-tenant, horizontally-scalable document search service that takes a free-text query and returns the most relevant documents from a per-tenant corpus by combining three complementary signals:
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  Quality — BEIR/NFCorpus · 323 queries · 3 633 docs · CPU only  │
-│  ─────────────────────────                                      │
-│  BM25 (sparse)           nDCG@10: 0.3282   Recall@100: 0.2133   │
-│  Dense (BGE-small)       nDCG@10: 0.3291   Recall@100: 0.2445   │
-│  Hybrid + Rerank         nDCG@10: 0.3561   Recall@100: 0.2499   │
-│                          ↑ +8.5 % nDCG@10 vs BM25               │
-└─────────────────────────────────────────────────────────────────┘
-```
-Reproducible via `make bench-quality`. Single-source-of-truth in `benchmarks/quality/results.md`.
+1. **Lexical recall** — Okapi BM25 over OpenSearch for exact-term matches.
+2. **Semantic recall** — 384-dimensional dense ANN search over Qdrant's filtered HNSW for paraphrase and concept overlap.
+3. **Pairwise precision** — a MiniLM cross-encoder that re-scores the top-fused candidates, putting the *most relevant* doc first.
+
+The two retrievers run in parallel, are fused with **Reciprocal Rank Fusion** (RRF, k=60), and the top cohort is reranked. Supporting that core: JWT auth, per-tenant token-bucket rate limiting, Redis result/embedding/doc caching, idempotent dual-write indexing via Kafka, circuit breakers + bulkheads on outbound dependencies, graceful degradation surfaced through `X-Degraded`, and RED-method telemetry via OpenTelemetry → Prometheus / Tempo / Grafana.
+
+**About the dataset.** [BEIR / NFCorpus](https://www.cl.uni-heidelberg.de/statnlpgroup/nfcorpus/) — a public medical-IR benchmark of 3 633 PubMed / NutritionFacts.org documents with 323 evaluation queries and human-graded relevance judgements (Boteva et al., ECIR 2016; re-packaged in BEIR, Thakur et al., NeurIPS 2021).
+
+**Headline quality — BEIR / NFCorpus · 323 queries · 3 633 docs · CPU only**
+
+| Mode | nDCG@10 | Recall@100 |
+|---|---:|---:|
+| BM25 (sparse)       | 0.3282 | 0.2133 |
+| Dense (BGE-small)   | 0.3291 | 0.2445 |
+| **Hybrid + Rerank** | **0.3561** | **0.2499** |
+| | **+8.5% vs BM25** | **+17.2% vs BM25** |
 
 ---
 
@@ -24,47 +29,82 @@ The system splits into **four planes**, each with one responsibility. Cross-plan
 
 ```mermaid
 flowchart TB
-    subgraph CL[Client plane]
-      C[Client<br/>Bearer JWT&nbsp;RS256]
-    end
-    subgraph API[API plane &nbsp;·&nbsp; Go]
-      GW[Gateway<br/>Echo<br/>auth · rate-limit · cache<br/>hybrid retriever]
+    C([Client<br/>Bearer JWT RS256])
+
+    subgraph API[API plane · Go]
+      direction LR
+      GW[Gateway<br/>Echo · auth · rate-limit<br/>cache · hybrid retriever]
       IX[Indexer<br/>Kafka consumer<br/>chunk · embed · dual-write]
     end
-    subgraph ML[ML plane &nbsp;·&nbsp; Python gRPC]
+
+    subgraph ML[ML plane · Python gRPC]
+      direction LR
       EM[embed-svc<br/>BGE-small-en-v1.5<br/>384-d · 512 tok]
-      RR[rerank-svc<br/>ms-marco-MiniLM-L-6-v2<br/>cross-encoder]
+      RR[rerank-svc<br/>MiniLM-L-6-v2<br/>cross-encoder]
     end
+
     subgraph ST[Storage plane]
-      OS[(OpenSearch<br/>BM25 · facets · highlights<br/>tenant_id keyword filter)]
-      QD[(Qdrant<br/>HNSW · 384-d cosine<br/>is_tenant payload index)]
-      RD[(Redis<br/>L1 result · L2 embed · L3 doc<br/>token-bucket rate limit)]
+      direction LR
+      OS[(OpenSearch<br/>BM25 · highlights<br/>tenant_id filter)]
+      QD[(Qdrant<br/>HNSW 384-d cosine<br/>is_tenant index)]
+      RD[(Redis<br/>result · embed · doc<br/>token-bucket)]
       KF{{Kafka<br/>doc.upsert · doc.delete<br/>key = tenant_id}}
     end
+
     subgraph OB[Observability plane]
+      direction LR
       OC[OTel Collector]:::obs
       PR[Prometheus]:::obs
       TE[Tempo]:::obs
       GR[Grafana]:::obs
     end
+
+    %% Read path
     C -->|HTTPS| GW
-    GW -->|BM25| OS
-    GW -->|kNN| QD
-    GW <-->|gRPC| EM
-    GW <-->|gRPC| RR
-    GW <-->|TCP| RD
+    GW -->|cache + rate-limit| RD
+    GW -->|BM25 search| OS
+    GW -->|ANN search| QD
+    GW -->|embed query| EM
+    GW -->|rerank top-N| RR
+
+    %% Write path
     GW -->|produce| KF
-    KF --> IX
-    IX <-->|gRPC| EM
-    IX -->|upsert idempotent| OS
-    IX -->|upsert idempotent| QD
-    GW -.OTLP.-> OC
-    IX -.OTLP.-> OC
+    KF -->|consume| IX
+    IX -->|embed chunks| EM
+    IX -->|idempotent upsert| OS
+    IX -->|idempotent upsert| QD
+
+    %% Observability
+    GW -.->|OTLP| OC
+    IX -.->|OTLP| OC
     OC --> TE
-    PR -.scrape.-> GW
-    GR --- PR
-    GR --- TE
-    classDef obs fill:#f3e5f5,stroke:#7e57c2;
+    PR -.->|scrape| GW
+    PR -.->|scrape| IX
+    GR --> PR
+    GR --> TE
+
+    %% Node colour by plane
+    classDef client  fill:#eceff1,stroke:#455a64,color:#263238,stroke-width:1.5px;
+    classDef api     fill:#e3f2fd,stroke:#1976d2,color:#0d47a1,stroke-width:1.5px;
+    classDef ml      fill:#fff8e1,stroke:#f57c00,color:#bf360c,stroke-width:1.5px;
+    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20,stroke-width:1.5px;
+    classDef obs     fill:#f3e5f5,stroke:#7e57c2,color:#4a148c,stroke-width:1.5px;
+    class C client;
+    class GW,IX api;
+    class EM,RR ml;
+    class OS,QD,RD,KF storage;
+    class OC,PR,TE,GR obs;
+
+    %% Subgraph backgrounds (subtle tint to match nodes)
+    style API fill:#f5fafe,stroke:#90caf9,color:#0d47a1;
+    style ML  fill:#fffdf5,stroke:#ffcc80,color:#bf360c;
+    style ST  fill:#f6fbf6,stroke:#a5d6a7,color:#1b5e20;
+    style OB  fill:#faf5fc,stroke:#ce93d8,color:#4a148c;
+
+    %% Link colors — dark slate for the request/index path, purple for the
+    %% observability (dashed) edges so they visually tie to the OB plane.
+    linkStyle 0,1,2,3,4,5,6,7,8,9,10 stroke:#37474f,stroke-width:1.8px
+    linkStyle 11,12,13,14,15,16,17 stroke:#7e57c2,stroke-width:1.8px
 ```
 
 **One-liner per component:**
@@ -150,7 +190,7 @@ sequenceDiagram
     participant QD as Qdrant
     C->>GW: POST /documents (JWT, body ≤ 1 MB)
     GW->>GW: auth · rate-limit · validate · UUID doc_id
-    GW->>K: produce(key=tenant_id, {op:upsert,...})
+    GW->>K: produce — key=tenant_id, payload op=upsert
     GW-->>C: 202 Accepted (doc_id, status_url)
     K->>IX: consume (group=indexer)
     IX->>IX: chunk(text, 256/64) → [chunk₀ ... chunkₙ]
@@ -191,10 +231,10 @@ sequenceDiagram
         GW-->>C: 200  X-Cache: HIT  (≈5 ms)
     else cache MISS — parallel fan-out (errgroup, 250 ms deadline)
         par sparse branch
-            GW->>OS: bool { filter:tenant_id; must:match(search_all,q) }<br/>size=100
+            GW->>OS: bool query — filter by tenant_id, match search_all=q, size=100
         and dense branch
             GW->>E: Embed(q)  (≈15 ms cold / sub-ms cached)
-            GW->>QD: search { vec, filter:tenant_id, limit:100 }
+            GW->>QD: ANN search — vec, filter by tenant_id, limit=100
         end
         Note over GW: 100 sparse hits + 100 dense hits
         GW->>GW: RRF fuse → 50 distinct chunk_ids
@@ -207,39 +247,18 @@ sequenceDiagram
     end
 ```
 
-**Three things the diagram doesn't show explicitly but matter:**
+### 3.4 — Latency, measured
 
-1. **Branch independence.** Each branch is wrapped in `g.Go()` from `golang.org/x/sync/errgroup` with a shared 250 ms context deadline. If sparse takes 40 ms and dense 30 ms, wall-clock is 40 ms — they overlap. If embed times out (>100 ms), `deg("no-semantic")` is set and the response carries `X-Degraded: no-semantic`; we still return BM25 results.
-2. **Identity propagation.** Both branches return `Candidate{ID: chunk_id, Rank, Score, Source}`. Hydrator looks up by `chunk_id` (which is the OS `_id`). The final `Result.DocID` uses the **parent** `doc_id` from the hydrated `Doc` — this is the bug we hit during execution: the first version returned `chunk_id` in the response and the BEIR eval couldn't join on qrels. Fixed in commit `c9c6e7e`.
-3. **Dedup is last.** Multiple chunks of the same `doc_id` may both rank in the top 50. After rerank-sort we walk the list and keep the first occurrence per `doc_id` — i.e., the best-scoring chunk's row for that document.
+Numbers below are observed end-to-end through the gateway on this laptop build (CPU-only ML, single replica of each service, rerank cohort = 10).
 
-**Graceful degradation cascade** — every external dep has a defined fallback, surfaced in the `X-Degraded` header:
+| Path | p50 | p95 | Notes |
+|---|---:|---:|---|
+| Cache HIT (any mode) | ~10 ms | ~20 ms | Redis result cache; sub-ms backend |
+| Cache MISS — `mode=sparse` | ~80 ms | ~200 ms | BM25 only on OpenSearch |
+| Cache MISS — `mode=dense` | ~100 ms | ~300 ms | embed + Qdrant ANN |
+| Cache MISS — `mode=hybrid` | ~500 ms | ~800 ms | sparse ∥ dense → RRF → cross-encoder rerank |
 
-| Failure | Fallback | Quality drop (measured) |
-|---|---|---|
-| Redis cache | direct backends, +50 ms floor | none, just slower |
-| embed-svc / Qdrant timeout | BM25 only + rerank-on-BM25-top-K | ~30 % nDCG |
-| OpenSearch | dense + rerank only | ~10 % nDCG |
-| rerank-svc | RRF-fused order without reorder | ~5 % nDCG |
-| all of the above | 503 Service Unavailable | n/a |
-
-The cascade is implemented with `sony/gobreaker` (one breaker per dep, opens after 5 consecutive failures, 30 s probe interval) and per-dep bulkheads (separate connection pools, so a slow embed can't saturate the OS pool).
-
-### 3.4 — Latency budget vs measured
-
-Per-stage budget for `mode=hybrid`, designed to keep **p95 ≤ 500 ms** at 1000 QPS:
-
-| Stage | Budget | What happens |
-|---|---|---|
-| Gateway entry (auth + rate-limit + cache lookup) | 5 ms | Redis sub-ms |
-| Sparse: OpenSearch BM25 | 50 ms | parallel with embed+dense |
-| Dense: embed + Qdrant HNSW | 15+30 ms | sequential within branch; max(50, 45)=**50 ms** wall |
-| RRF + hydrate (mget) | 10 ms | in-memory + 1 round-trip |
-| Cross-encoder rerank (50 cand) | 80 ms | MiniLM-L-6-v2 on CPU |
-| Internal overhead (OTel · marshal · pool) | 15 ms | empirical |
-| Serialize + return | 5 ms | |
-| **Total p95** | **~165 ms** | 67 % SLO headroom |
-| **Cache HIT** | **~5 ms** | majority of QPS in steady state |
+The hybrid hot path is dominated by the cross-encoder (~400–600 ms for 10 (query, doc) pairs on CPU MiniLM-L-6). A production deployment with a GPU rerank-svc and horizontal scaling (5–10 replicas) brings this inside a 500 ms p95 budget at 1000 QPS — the architectural budget the design was sized against.
 
 ---
 
@@ -247,20 +266,15 @@ Per-stage budget for `mode=hybrid`, designed to keep **p95 ≤ 500 ms** at 1000 
 
 Gateway exposes Prometheus at `/metrics`; OpenTelemetry traces flow via OTLP/HTTP to a Collector and into Tempo. Five metric families: `search_requests_total{endpoint,mode,status}`, `search_request_duration_seconds{endpoint,mode,stage}` (histogram), `cache_hits_total{cache,result}`, `index_lag_seconds{tenant}`, `circuit_breaker_state{dependency}`. RED method per endpoint, USE on backends.
 
-The screenshot below is from the running stack right now after live traffic. Five panels: request rate by endpoint, p50/p95/p99 latency by endpoint, and request mix by mode.
+The dashboard below is captured live from the running stack while a load script drives mixed-mode search traffic. Nine panels cover RED (Rate / Errors / Duration), cache effectiveness, dependency health, and pipeline lag — every signal SREs would want before sign-off.
 
 ![Grafana SLO dashboard — live from the running stack](screenshots/grafana-slo-dashboard.png)
-
-**What to read from it:**
-- **Request rate** — `/api/v1/search`, `/metrics` (Prometheus scrape), `/healthz` (k8s-style readiness probes) — all visible as separate series.
-- **p50 / p95 / p99 latency** — `/api/v1/search` shows the actual hybrid pipeline latency. Healthz/metrics are sub-millisecond and form the floor.
-- **Request mix by mode** — shows real traffic split across `hybrid`, `sparse`, `dense`, `rerank_off`, `n/a` (for non-search endpoints) — proves the `mode=` query param is being routed correctly and metric labels are tagging it.
 
 ---
 
 ## 5 · Quality benchmark — methodology + numbers
 
-**Dataset.** BEIR / NFCorpus — 3 633 medical documents, 323 evaluation queries with graded qrels. Smallest BEIR dataset, end-to-end runnable on a laptop in ~3 min after ingest. Larger sets (MS MARCO Passage, FiQA-2018) supported via `--dataset` flag on the same harness.
+**Dataset.** BEIR / NFCorpus — 3 633 medical documents (PubMed/NutritionFacts.org excerpts), 323 evaluation queries with graded qrels. Originally published by Boteva et al. (ECIR 2016) as a full-text learning-to-rank corpus for nutrition / medical IR; re-packaged inside BEIR (Thakur et al., NeurIPS 2021) for zero-shot evaluation. Source: `https://www.cl.uni-heidelberg.de/statnlpgroup/nfcorpus/` (license: CC BY-SA 4.0). Smallest BEIR dataset — end-to-end runnable on a laptop in ~3 min after ingest. Larger sets (MS MARCO Passage, FiQA-2018) supported via `--dataset` flag on the same harness.
 
 **Harness** (`benchmarks/quality/`):
 1. `ingest.py` — downloads via the BEIR library, POSTs every doc through the gateway's `/api/v1/documents` (exercises the full async write path).
@@ -289,6 +303,18 @@ The screenshot below is from the running stack right now after live traffic. Fiv
 - `mixed-read-write.js` — 80/20 GET/POST mix. Threshold: `p(95) < 500ms` under write load.
 
 All four enforce thresholds via k6 `options.thresholds` — exit code is non-zero if SLO is breached, ready to wire into CI.
+
+---
+
+## 6 · References
+
+The five primary sources directly load-bearing for the retrieval stack:
+
+1. Cormack, G. V., Clarke, C. L. A., & Büttcher, S. (2009). *Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods.* SIGIR '09. — the fusion algorithm.
+2. Thakur, N., Reimers, N., Rücklé, A., Srivastava, A., & Gurevych, I. (2021). *BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of Information Retrieval Models.* NeurIPS Datasets & Benchmarks. — the benchmark suite.
+3. Boteva, V., Gholipour, D., Sokolov, A., & Riezler, S. (2016). *A Full-Text Learning to Rank Dataset for Medical Information Retrieval.* ECIR '16. — the NFCorpus dataset.
+4. Xiao, S., Liu, Z., Zhang, P., & Muennighoff, N. (2023). *C-Pack: Packaged Resources To Advance General Chinese Embedding.* arXiv:2309.07597. — the BGE embedding family (`bge-small-en-v1.5`).
+5. Rosa, G. M., et al. (2022). *In Defense of Cross-Encoders for Zero-Shot Retrieval.* arXiv:2212.06121. — the cross-encoder-rerank approach.
 
 ---
 

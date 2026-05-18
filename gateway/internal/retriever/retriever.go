@@ -84,7 +84,10 @@ type Response struct {
 
 const (
 	candidatePool = 100
-	rerankCohort  = 50
+	// rerankCohort capped at 10 (down from 50) so a single CPU-only rerank-svc
+	// replica stays inside the per-call timeout on laptop hardware.
+	// At cluster scale this should be raised back to 50 with horizontal rerank scaling.
+	rerankCohort = 10
 )
 
 func (r *Retriever) Retrieve(ctx context.Context, req Request) (Response, error) {

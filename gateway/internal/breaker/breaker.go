@@ -6,8 +6,22 @@ import (
 	"context"
 	"time"
 
+	"github.com/dss/gateway/internal/obs"
 	"github.com/sony/gobreaker"
 )
+
+func stateToFloat(s gobreaker.State) float64 {
+	switch s {
+	case gobreaker.StateClosed:
+		return 0
+	case gobreaker.StateHalfOpen:
+		return 1
+	case gobreaker.StateOpen:
+		return 2
+	default:
+		return -1
+	}
+}
 
 // Config tunes the underlying circuit breaker. Zero values fall back to
 // conservative defaults (5 consecutive failures, 30s open duration).
@@ -32,15 +46,20 @@ func New(name string, cfg Config) *Breaker {
 	if cfg.OpenDuration == 0 {
 		cfg.OpenDuration = 30_000
 	}
-	return &Breaker{
+	b := &Breaker{
 		cb: gobreaker.NewCircuitBreaker(gobreaker.Settings{
 			Name: name,
 			ReadyToTrip: func(c gobreaker.Counts) bool {
 				return c.ConsecutiveFailures >= cfg.MaxFailures
 			},
 			Timeout: time.Duration(cfg.OpenDuration) * time.Millisecond,
+			OnStateChange: func(name string, _, to gobreaker.State) {
+				obs.CircuitState.WithLabelValues(name).Set(stateToFloat(to))
+			},
 		}),
 	}
+	obs.CircuitState.WithLabelValues(name).Set(stateToFloat(b.cb.State()))
+	return b
 }
 
 // Do runs fn under the breaker. When the breaker is open, fn is not invoked

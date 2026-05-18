@@ -29,6 +29,20 @@ class RerankServicer(rerank_pb2_grpc.RerankerServicer):
 def _make_server(port: int = 0):
     cfg = Config()
     model = RerankModel(cfg.model_name)
+    # Warm the cross-encoder so the first user-facing call doesn't pay the
+    # PyTorch JIT / kernel-cache cost. Use a realistic-length passage so the
+    # attention tensors get sized like real traffic and the kernels for that
+    # shape are compiled+cached; otherwise the first real call still pays JIT.
+    _warmup_q = "what are the long-term cardiovascular effects of diet"
+    _warmup_p = (
+        "Recent meta-analyses of randomised controlled trials have examined the "
+        "long-term cardiovascular effects of various dietary patterns. The "
+        "Mediterranean diet, characterised by high intake of olive oil, nuts, "
+        "vegetables and fish, was associated with a relative risk reduction of "
+        "29% for major cardiovascular events over a five-year follow-up period. "
+    ) * 4  # ~120 tokens, close to real document chunks
+    _ = model.score_batch([(_warmup_q, _warmup_p)] * 20)
+    logger.info("rerank-service warmup complete")
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=8),
         options=[("grpc.max_receive_message_length", 32 * 1024 * 1024)],

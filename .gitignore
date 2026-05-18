@@ -43,3 +43,13 @@ benchmarks/quality/runs/
 benchmarks/quality/.venv/
 benchmarks/quality/__pycache__/
 benchmarks/perf/runs/
+
+# AI workflow artifacts — never commit
+.claude/
+docs/superpowers/
+
+# Intermediate diagram sources (PNG outputs are committed)
+submission/diagrams/*.mmd
+
+# Original assignment text (copyrighted, do not republish)
+Software Engineer interview questions.md

@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -46,6 +49,19 @@ func main() {
 		slog.Error("otel tracer init", "err", err)
 	}
 	defer shutdownTracer(context.Background())
+
+	obs.MustRegister()
+	metricsPort := env("METRICS_PORT", "9100")
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", promhttp.Handler())
+	metricsSrv := &http.Server{Addr: ":" + metricsPort, Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		slog.Info("indexer metrics listening", "port", metricsPort)
+		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("metrics listen", "err", err)
+		}
+	}()
+	defer metricsSrv.Close()
 
 	osC, err := osclient.New(osURL, osIndex)
 	if err != nil {

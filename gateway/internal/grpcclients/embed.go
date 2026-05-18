@@ -21,8 +21,10 @@ func NewEmbedClient(conn *grpc.ClientConn) *EmbedClient {
 }
 
 // Embed returns a single dense vector for the given text.
+// Timeout: 300 ms tuned for CPU-only BGE-small on a laptop (~30 ms steady,
+// up to ~200 ms cold). Production target with GPU embed-svc is 100 ms.
 func (c *EmbedClient) Embed(ctx context.Context, text string) ([]float32, error) {
-	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
 	resp, err := c.stub.Embed(ctx, &embedv1.EmbedRequest{Text: text})
 	if err != nil {
