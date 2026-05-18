@@ -26,4 +26,5 @@ ml/*/models/
 
 # Generated gRPC stubs (regenerated locally via proto/generate.sh)
 gateway/internal/grpcclients/gen/
+indexer/internal/embedclient/gen/
 ml/*/proto_gen/

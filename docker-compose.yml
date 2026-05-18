@@ -102,6 +102,24 @@ services:
       embed-service:  { condition: service_healthy }
       rerank-service: { condition: service_healthy }
 
+  indexer:
+    build:
+      context: ./indexer
+      dockerfile: Dockerfile
+    container_name: dss-indexer
+    environment:
+      - OPENSEARCH_URL=http://opensearch:9200
+      - OPENSEARCH_INDEX=documents
+      - QDRANT_HOST=qdrant
+      - QDRANT_COLLECTION=documents
+      - KAFKA_BROKERS=kafka:9092
+      - EMBED_SERVICE_ADDR=embed-service:50051
+    depends_on:
+      kafka:         { condition: service_healthy }
+      embed-service: { condition: service_healthy }
+      opensearch:    { condition: service_healthy }
+      qdrant:        { condition: service_healthy }
+
   kafka:
     image: apache/kafka:3.7.0
     container_name: dss-kafka

@@ -8,10 +8,11 @@ cd "$HERE"
 #                    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 
 GO_OUT="../gateway/internal/grpcclients/gen"
+INDEXER_GO_OUT="../indexer/internal/embedclient/gen"
 PY_OUT_EMBED="../ml/embed-service/proto_gen"
 PY_OUT_RERANK="../ml/rerank-service/proto_gen"
 
-mkdir -p "$GO_OUT" "$PY_OUT_EMBED" "$PY_OUT_RERANK"
+mkdir -p "$GO_OUT" "$INDEXER_GO_OUT" "$PY_OUT_EMBED" "$PY_OUT_RERANK"
 
 # Go: each proto into its own package directory (paths=import respects the
 # `option go_package = ".../v1;…v1"` so files land at gen/embed/v1/ and gen/rerank/v1/).
@@ -23,6 +24,12 @@ for f in embed.proto rerank.proto; do
          --go-grpc_out="$GO_OUT" --go-grpc_opt=module=github.com/dss/proto \
          "$f"
 done
+
+# Indexer needs only the embed stubs (it does not call rerank).
+rm -rf "$INDEXER_GO_OUT/embed" "$INDEXER_GO_OUT/github.com"
+protoc --go_out="$INDEXER_GO_OUT" --go_opt=module=github.com/dss/proto \
+       --go-grpc_out="$INDEXER_GO_OUT" --go-grpc_opt=module=github.com/dss/proto \
+       embed.proto
 
 # Python: each ML service only needs its own proto
 python -m grpc_tools.protoc -I. \
