@@ -20,12 +20,14 @@ import (
 	"github.com/dss/gateway/internal/handlers"
 	"github.com/dss/gateway/internal/health"
 	gwkafka "github.com/dss/gateway/internal/kafka"
+	"github.com/dss/gateway/internal/obs"
 	"github.com/dss/gateway/internal/opensearch"
 	"github.com/dss/gateway/internal/qdrant"
 	"github.com/dss/gateway/internal/ratelimit"
 	"github.com/dss/gateway/internal/retriever"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -34,6 +36,15 @@ func main() {
 	cfg := config.Load()
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
+
+	shutdownTracer, err := obs.InitTracer(context.Background(), cfg.ServiceName, cfg.OTLPEndpoint, 0.1)
+	if err != nil {
+		slog.Error("otel tracer init", "err", err)
+	}
+	defer shutdownTracer(context.Background())
+	if cfg.MetricsEnabled {
+		obs.MustRegister()
+	}
 
 	var jwtValidator *auth.Validator
 	if cfg.JWTPublicKeyPath != "" {
@@ -107,6 +118,9 @@ func main() {
 	e.HideBanner = true
 	e.Use(middleware.Recover())
 	e.Use(middleware.RequestID())
+	e.Use(obs.Middleware())
+
+	e.GET("/metrics", echo.WrapHandler(promhttp.Handler()))
 
 	v1 := e.Group("/api/v1")
 	healthH := health.NewHandler(nil) // dependency checks wired later

@@ -20,6 +20,9 @@ type Config struct {
 	JWTPublicKeyPath   string
 	IndexingLagTimeout time.Duration
 	LogLevel           string
+	OTLPEndpoint       string
+	ServiceName        string
+	MetricsEnabled     bool
 }
 
 func Load() Config {
@@ -37,6 +40,9 @@ func Load() Config {
 		JWTPublicKeyPath:   env("JWT_PUBLIC_KEY_PATH", ""),
 		IndexingLagTimeout: time.Duration(atoi("INDEXING_LAG_TIMEOUT_MS", 3000)) * time.Millisecond,
 		LogLevel:           env("LOG_LEVEL", "info"),
+		OTLPEndpoint:       env("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+		ServiceName:        env("OTEL_SERVICE_NAME", "dss-gateway"),
+		MetricsEnabled:     env("METRICS_ENABLED", "true") == "true",
 	}
 }
 
