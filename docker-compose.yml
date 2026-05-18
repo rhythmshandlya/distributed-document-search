@@ -77,6 +77,31 @@ services:
       start_period: 60s
       retries: 5
 
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: dss-gateway
+    environment:
+      - HTTP_PORT=8080
+      - OPENSEARCH_URL=http://opensearch:9200
+      - OPENSEARCH_INDEX=documents
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6334
+      - QDRANT_COLLECTION=documents
+      - REDIS_ADDR=redis:6379
+      - KAFKA_BROKERS=kafka:9092
+      - EMBED_SERVICE_ADDR=embed-service:50051
+      - RERANK_SERVICE_ADDR=rerank-service:50052
+    ports: ["8080:8080"]
+    depends_on:
+      opensearch: { condition: service_healthy }
+      qdrant:     { condition: service_healthy }
+      redis:      { condition: service_healthy }
+      kafka:      { condition: service_healthy }
+      embed-service:  { condition: service_healthy }
+      rerank-service: { condition: service_healthy }
+
   kafka:
     image: apache/kafka:3.7.0
     container_name: dss-kafka
