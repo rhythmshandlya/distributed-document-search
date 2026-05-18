@@ -1,0 +1,36 @@
+syntax = "proto3";
+package dss.rerank.v1;
+
+option go_package = "github.com/dss/proto/rerank/v1;rerankv1";
+
+service Reranker {
+  rpc Rerank (RerankRequest) returns (RerankResponse);
+  rpc Health (HealthRequest) returns (HealthResponse);
+}
+
+message RerankRequest {
+  string query = 1;
+  repeated Candidate candidates = 2;
+  string trace_id = 3;
+}
+
+message Candidate {
+  string doc_id = 1;
+  string text = 2;
+}
+
+message RerankResponse {
+  repeated ScoredCandidate scored = 1;
+  string model_version = 2;
+}
+
+message ScoredCandidate {
+  string doc_id = 1;
+  float score = 2;
+}
+
+message HealthRequest {}
+message HealthResponse {
+  string status = 1;
+  string model_version = 2;
+}

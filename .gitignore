@@ -23,3 +23,7 @@ ml/*/models/
 # Logs / runtime
 *.log
 /data/
+
+# Generated gRPC stubs (regenerated locally via proto/generate.sh)
+gateway/internal/grpcclients/gen/
+ml/*/proto_gen/

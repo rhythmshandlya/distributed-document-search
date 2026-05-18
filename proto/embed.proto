@@ -1,0 +1,40 @@
+syntax = "proto3";
+package dss.embed.v1;
+
+option go_package = "github.com/dss/proto/embed/v1;embedv1";
+
+service Embedder {
+  rpc Embed (EmbedRequest) returns (EmbedResponse);
+  rpc EmbedBatch (EmbedBatchRequest) returns (EmbedBatchResponse);
+  rpc Health (HealthRequest) returns (HealthResponse);
+}
+
+message EmbedRequest {
+  string text = 1;
+  string trace_id = 2;
+}
+
+message EmbedResponse {
+  repeated float vector = 1;
+  string model_version = 2;
+}
+
+message EmbedBatchRequest {
+  repeated string texts = 1;
+  string trace_id = 2;
+}
+
+message EmbedBatchResponse {
+  repeated Vector vectors = 1;
+  string model_version = 2;
+}
+
+message Vector {
+  repeated float values = 1;
+}
+
+message HealthRequest {}
+message HealthResponse {
+  string status = 1;     // "ok" | "loading" | "error"
+  string model_version = 2;
+}
